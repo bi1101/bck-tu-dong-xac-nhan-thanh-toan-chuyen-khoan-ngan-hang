@@ -101,6 +101,16 @@ abstract class WC_Base_Mpay extends WC_Payment_Gateway
 	}
 
 	/**
+	 * Ensure the gateway is only offered when configured with at least one bank account.
+	 *
+	 * @return bool
+	 */
+	public function is_available()
+	{
+		return parent::is_available() && ! empty( $this->account_details );
+	}
+
+	/**
 	 * Generate account details html.
 	 *
 	 * @return string
@@ -218,6 +228,154 @@ abstract class WC_Base_Mpay extends WC_Payment_Gateway
 		}
 		#update_option( 'woocommerce_bacs_accounts', $accounts );
 	}
+
+	/**
+	 * Return canonical structured payment instruction data for an order.
+	 *
+	 * @param mixed $order Order object or ID.
+	 * @return array<string,mixed>|null
+	 */
+	public function get_payment_instructions_data( $order )
+	{
+		if ( is_numeric( $order ) && function_exists( 'wc_get_order' ) ) {
+			$order = wc_get_order( absint( $order ) );
+		}
+		if ( ! $order || ! method_exists( $order, 'get_id' ) ) {
+			return null;
+		}
+
+		$order_id         = (int) $order->get_id();
+		$settings         = ! empty( $this->plugin_settings ) ? $this->plugin_settings : MpayPayment::get_settings();
+		$order_status     = (string) $order->get_status();
+		$is_paid          = MpayPayment::is_order_paid_for_bck( $order, $settings );
+		$is_underpaid     = MpayPayment::is_order_underpaid_for_bck( $order, $settings );
+		$expected_paid    = isset( $settings['order_status']['order_status_after_paid'] ) ? (string) $settings['order_status']['order_status_after_paid'] : 'wc-completed';
+		$underpaid_status = isset( $settings['order_status']['order_status_after_underpaid'] ) ? (string) $settings['order_status']['order_status_after_underpaid'] : 'wc-processing';
+		$raw_total        = (float) $order->get_total();
+		$amount           = (int) round( $raw_total );
+		$formatted_amount = number_format( $raw_total, 0 );
+		$transfer_content = MpayPayment::get_order_transfer_content( $order, $settings );
+		$raw_received     = method_exists( $order, 'get_meta' ) ? $order->get_meta( '_bck_received_amount' ) : '';
+		$received_amount  = ( '' !== $raw_received && is_numeric( $raw_received ) ) ? (float) $raw_received : null;
+
+		$raw_accounts     = apply_filters( 'woocommerce_' . $this->bank_id . '_accounts', $this->account_details, $order_id );
+		$payment_gateways = function_exists( 'WC' ) && WC()->payment_gateways() ? WC()->payment_gateways()->payment_gateways() : array();
+		$banks_list       = MpayPayment::get_list_banks();
+		$legacy_bin_list  = array_flip( MpayPayment::get_list_bin() );
+		$accounts         = array();
+
+		foreach ( is_array( $raw_accounts ) ? $raw_accounts : array() as $bacs_account ) {
+			$bacs_account = (object) $bacs_account;
+			$acct_bank_id = isset( $bacs_account->bank_name ) && '' !== $bacs_account->bank_name ? (string) $bacs_account->bank_name : (string) $this->bank_id;
+			$acct_bin     = MpayPayment::get_bin_by_bank_id( $acct_bank_id );
+			if ( '' === $acct_bin ) {
+				$acct_bin = isset( $legacy_bin_list[ $acct_bank_id ] ) ? $legacy_bin_list[ $acct_bank_id ] : $acct_bank_id;
+			}
+			$display_bank_name = ! empty( $payment_gateways[ 'mpay_up_' . $acct_bank_id ] )
+				? $payment_gateways[ 'mpay_up_' . $acct_bank_id ]->bank_name
+				: ( isset( $banks_list[ $acct_bank_id ] ) ? $banks_list[ $acct_bank_id ] : strtoupper( $acct_bank_id ) );
+
+			$account_fields = apply_filters(
+				'woocommerce_hpc_account_fields',
+				array(
+					'bank_name'      => array(
+						'label' => __( 'Bank', 'bck-verify-bank-transfer' ),
+						'value' => $display_bank_name,
+					),
+					'account_number' => array(
+						'label' => __( 'Account number', 'bck-verify-bank-transfer' ),
+						'value' => isset( $bacs_account->account_number ) ? (string) $bacs_account->account_number : '',
+					),
+					'account_name'   => array(
+						'label' => __( 'Account name', 'bck-verify-bank-transfer' ),
+						'value' => isset( $bacs_account->account_name ) ? (string) $bacs_account->account_name : '',
+					),
+					'bin'            => array(
+						'label' => __( 'Bin', 'bck-verify-bank-transfer' ),
+						'value' => $acct_bin,
+					),
+					'amount'         => array(
+						'label' => __( 'Amount', 'bck-verify-bank-transfer' ),
+						'value' => $formatted_amount,
+					),
+					'raw_amount'     => array(
+						'label' => __( 'Raw amount', 'bck-verify-bank-transfer' ),
+						'value' => $amount,
+					),
+					'content'        => array(
+						'label' => __( 'Content', 'bck-verify-bank-transfer' ),
+						'value' => $transfer_content,
+					),
+				),
+				$order_id
+			);
+
+			$resolved_bank_label = isset( $account_fields['bank_name']['value'] ) ? (string) $account_fields['bank_name']['value'] : $display_bank_name;
+			if ( isset( $banks_list[ $resolved_bank_label ] ) ) {
+				$resolved_bank_label = $banks_list[ $resolved_bank_label ];
+			}
+			$resolved_bin     = isset( $account_fields['bin']['value'] ) ? (string) $account_fields['bin']['value'] : $acct_bin;
+			$resolved_acct_no = isset( $account_fields['account_number']['value'] ) ? (string) $account_fields['account_number']['value'] : '';
+			$resolved_acct_nm = isset( $account_fields['account_name']['value'] ) ? (string) $account_fields['account_name']['value'] : '';
+			$resolved_content = isset( $account_fields['content']['value'] ) ? (string) $account_fields['content']['value'] : $transfer_content;
+			$resolved_amt_fmt = isset( $account_fields['amount']['value'] ) ? (string) $account_fields['amount']['value'] : $formatted_amount;
+
+			$qr_urls    = $this->get_qrcode_vietqr_img_url( $account_fields );
+			$qr_type    = 'none';
+			$qr_payload = '';
+			if ( preg_match( '/^\d{6}$/', $resolved_bin ) ) {
+				$qr_type    = 'vietqr';
+				$qr_payload = MpayPayment::build_vietqr_payload( $resolved_bin, $resolved_acct_no, $amount, $resolved_content );
+			} elseif ( 'momo' === $resolved_bin || 'momo' === $acct_bank_id ) {
+				$qr_type = 'momo';
+			} elseif ( 'viettelpay' === $resolved_bin || 'viettelpay' === $acct_bank_id ) {
+				$qr_type = 'viettelpay';
+			}
+
+			$accounts[] = array(
+				'bank_id'          => $acct_bank_id,
+				'bank_name'        => $resolved_bank_label,
+				'bank_logo'        => MpayPayment::get_bank_icon( $acct_bank_id ),
+				'bin'              => $resolved_bin,
+				'account_number'   => $resolved_acct_no,
+				'account_name'     => $resolved_acct_nm,
+				'amount'           => $amount,
+				'formatted_amount' => $resolved_amt_fmt,
+				'transfer_content' => $resolved_content,
+				'qr_type'          => $qr_type,
+				'qr_payload'       => $qr_payload,
+				'qr_url'           => isset( $qr_urls['img_url'] ) ? (string) $qr_urls['img_url'] : '',
+				'pay_url'          => isset( $qr_urls['pay_url'] ) ? (string) $qr_urls['pay_url'] : '',
+				'account_fields'   => $account_fields,
+			);
+		}
+
+		$auto_check = ! empty( $settings['auto_check_status'] ) && ( (int) $settings['auto_check_status'] > 0 || 'yes' === $settings['auto_check_status'] || 'on' === $settings['auto_check_status'] );
+
+		return array(
+			'order_id'             => $order_id,
+			'order_key'            => method_exists( $order, 'get_order_key' ) ? (string) $order->get_order_key() : '',
+			'order_status'         => 'wc-' . $order_status,
+			'is_paid'              => $is_paid,
+			'is_underpaid'         => $is_underpaid,
+			'expected_paid_status' => $expected_paid,
+			'underpaid_status'     => $underpaid_status,
+			'gateway_id'           => (string) $this->id,
+			'bank_id'              => (string) $this->bank_id,
+			'bank_name'            => (string) $this->bank_name,
+			'title'                => (string) $this->title,
+			'description'          => (string) $this->description,
+			'instructions'         => (string) $this->instructions,
+			'bank_logo'            => MpayPayment::get_bank_icon( $this->bank_id ),
+			'currency'             => method_exists( $order, 'get_currency' ) ? (string) $order->get_currency() : 'VND',
+			'amount'               => $amount,
+			'formatted_amount'     => $formatted_amount,
+			'transfer_content'     => $transfer_content,
+			'received_amount'      => $received_amount,
+			'auto_check_status'    => $auto_check,
+			'accounts'             => $accounts,
+		);
+	}
 	
 	/**
 	 * Output for the order received page.
@@ -261,6 +419,23 @@ abstract class WC_Base_Mpay extends WC_Payment_Gateway
 	public function email_instructions($order, $sent_to_admin, $plain_text = false)
 	{
 		if (!$sent_to_admin && $this->id === $order->get_payment_method() && $order->has_status('on-hold')) {
+			if ( $plain_text ) {
+				$data = $this->get_payment_instructions_data( $order );
+				if ( $this->instructions ) {
+					echo wp_strip_all_tags( $this->instructions ) . "\n\n";
+				}
+				if ( is_array( $data ) && ! empty( $data['accounts'] ) ) {
+					echo wp_strip_all_tags( __( 'Our bank details', 'bck-verify-bank-transfer' ) ) . "\n";
+					foreach ( $data['accounts'] as $account ) {
+						echo wp_strip_all_tags( __( 'Account name', 'bck-verify-bank-transfer' ) ) . ': ' . $account['account_name'] . "\n";
+						echo wp_strip_all_tags( __( 'Account number', 'bck-verify-bank-transfer' ) ) . ': ' . $account['account_number'] . "\n";
+						echo wp_strip_all_tags( __( 'Bank', 'bck-verify-bank-transfer' ) ) . ': ' . $account['bank_name'] . "\n";
+						echo wp_strip_all_tags( __( 'Amount', 'bck-verify-bank-transfer' ) ) . ': ' . $account['formatted_amount'] . " VND\n";
+						echo wp_strip_all_tags( __( 'Content', 'bck-verify-bank-transfer' ) ) . ': ' . $account['transfer_content'] . "\n\n";
+					}
+				}
+				return;
+			}
 			if ($this->instructions) {
 				echo wp_kses_post(wpautop(wptexturize($this->instructions)) . PHP_EOL);
 			}
@@ -280,354 +455,180 @@ abstract class WC_Base_Mpay extends WC_Payment_Gateway
 	 */
 	private function bank_details($order_id = '', $is_sent_email = false)
 	{
-		/*if (!$is_sent_email) {
-			hpc_console_log($this->account_details);
-		}*/
 		if (empty($this->account_details)) {
 			return;
 		}
-		// Get order and store in $order.
 		$order = wc_get_order($order_id);
-		$order_status  = $order->get_status();
-		$to = $order->get_billing_email();
-		$subject = 'Thanh Toán đơn hàng';
-		// Get the order country and country $locale.
-		$country = $order->get_billing_country();
-		$locale  = $this->get_country_locale();
-		// Get sortcode label in the $locale array and use appropriate one.
-		$sortcode = isset($locale[$country]['sortcode']['label']) ? $locale[$country]['sortcode']['label'] : __('Sort code', 'woocommerce');
-		$bacs_accounts = apply_filters( 'woocommerce_'.$this->bank_id.'_accounts', $this->account_details, $order_id );
-		$is_payment = false;
-		if ("wc-{$order_status}" ==  $this->plugin_settings['order_status']['order_status_after_paid']) {
-			$is_payment = true;
+		if ( ! $order ) {
+			return;
 		}
-		$auto_check = !empty($this->plugin_settings['auto_check_status']) && (int)$this->plugin_settings['auto_check_status'];
-
-		if (!empty($bacs_accounts)) {
-			$account_html = '';
-			$has_details  = false;
-			$bin_list = array_flip(MpayPayment::get_list_bin());
-
-			$output = '';
-			if(count($bacs_accounts)>1) $output.= '<p>Thanh toán một trong các tài khoản dưới đây</p>';
-			if(!$is_payment) {
-				$output .= "<style>#image_loading{margin-left:auto;margin-right:auto;width:35%}#btnDownloadQR{width:100%;border-radius:0;padding-left:10px!important;padding-right:10px!important;border-color:#0274be;background-color:#0274be;color:#fff;line-height:1}td{width:25%}#qrcode canvas{border:2px solid #ccc;padding:20px}.woocommerce-mpay-bck-qr-scan{text-align:center;margin-top:0}.woocommerce-mpay-bck-bank-details{text-align:center;margin-top:10px}.woocommerce-mpay-bck-qr-scan img{margin:auto}.qhtp-timer{font-size:25px;}";
-				
-				if(count($bacs_accounts)<=1) $output.= '#banks_details >h3{display:none;}';
-				$output.= '</style>';
-			}
-$output.= '<div id="banks_details">';
-
-if($is_payment) {
-	$output .= '<div class="mpay-success"><img src="' . MPAY_URL.'/assets/success-icon.png' . '"  style = "max-width: 100px; margin: 20px" id =""/>';
-	$output.='<h2>Bạn đã thanh toán</h2>';
-	$output .= '<a class="button wp-element-button mpay-home-button" href="' . esc_url( home_url( '/' ) ) . '">' . esc_html__( 'Return to homepage', 'bck-verify-bank-transfer' ) . '</a>';
-	$output.= '</div>';
-	//$output.= '</div>';
-}
-else {
-	$payment_gateways = WC()->payment_gateways->payment_gateways();
-			foreach ($bacs_accounts as $i=> $bacs_account) {
-				$bacs_account = (object) $bacs_account;
-
-				if ( $bacs_account->account_name) {
-					$account_html .= '<h3 class="wc-bacs-bank-details-account-name">' . wp_kses_post(wp_unslash($bacs_account->account_name)) . ':</h3>' . PHP_EOL;
-				}
-				
-				$bacs_account->bin = isset($bin_list[$this->bank_id])? $bin_list[$this->bank_id]: $this->bank_id;
-
-				$account_html .= '<ul class="wc-bacs-bank-details order_details bacs_details">' . PHP_EOL;
-				// BACS account fields shown on the thanks page and in emails.
-				$account_fields = apply_filters(
-					'woocommerce_hpc_account_fields',
-					array(
-						'bank_name'      => array(
-							'label' => __('Bank', 'bck-verify-bank-transfer'),
-							'value' => !empty($payment_gateways['mpay_up_'.$bacs_account->bank_name])? $payment_gateways['mpay_up_'.$bacs_account->bank_name]->bank_name: strtoupper($bacs_account->bank_name),
-						),
-						'account_number' => array(
-							'label' => __('Account number', 'bck-verify-bank-transfer'),
-							'value' => $bacs_account->account_number,
-						),
-						'account_name' => array(
-							'label' => __('Account name', 'bck-verify-bank-transfer'),
-							'value' => $bacs_account->account_name,
-						),
-						'bin' => array(
-							'label' => __('Bin', 'bck-verify-bank-transfer'),
-							'value' => $bacs_account->bin,
-						),
-						'amount'            => array(
-							'label' => __('Amount', 'bck-verify-bank-transfer'),
-							'value' => number_format($order->get_total(), 0),
-						),
-						'content'            => array(
-							'label' => __('Content', 'bck-verify-bank-transfer'),
-							'value' =>	MpayPayment::transaction_text($this->plugin_settings['bank_transfer']['transaction_prefix'] . '' . $order_id, $this->plugin_settings),
-						),
-					),
-					$order_id
-				);
-				$qrcode_url = "";
-				$qrcode_page = "";
-				$disabled = '';	#_print($account_fields['bank_name']['value']);
-				//check đã thah toán chưa
-				if (!$is_payment) {
-
-
-					// if (!$is_sent_email) {
-					// 	$dataQR = $this->get_qrcode_vietqr($account_fields);
-					// 	if (isset($dataQR)) {
-					// 		$dataQR = json_decode($dataQR);
-					// 		$qrcode_url = $dataQR->data->qrDataURL;
-					// 	}
-					// } else {
-					// 	$data = $this->get_qrcode_vietqr_img_url($account_fields);
-					// 	$qrcode_url  = $data['img_url'];
-					// 	$qrcode_page = $data['pay_url'];
-					// }
-
-
-					if (false && !$is_sent_email) {
-						$dataQR = $this->get_qrcode_vietqr($account_fields);
-						if (isset($dataQR)) {
-							$dataQR = json_decode($dataQR);
-							$qrcode_url = !empty($dataQR->data)? $dataQR->data->qrDataURL: '';
-						}
-					} else {
-						$data = $this->get_qrcode_vietqr_img_url($account_fields);
-						$qrcode_url  = $data['img_url'];
-						$qrcode_page = $data['pay_url'];
-					}
-					if (empty($this->order_content)) {
-						$order_content = __('I have already paid', 'bck-verify-bank-transfer');
-					} else {
-						$order_content = $this->order_content;
-					}
-				} else {
-					$order_content = __('You paid', 'bck-verify-bank-transfer');
-					$disabled .= 'disabled';
-				}
-				$banks_list = MpayPayment::get_list_banks();
-				$account_fields['bank_name']['value'] = isset($banks_list[$account_fields['bank_name']['value']])? $banks_list[$account_fields['bank_name']['value']]: $account_fields['bank_name']['value'];
-				foreach ($account_fields as $field) {
-					if (!empty($field['value'])) {
-						$has_details   = true;
-					}
-				}
-				$account_html .= '</ul>';
-
-				//hiển thị nút tải trên điện thoại và ko phải email
-				$show_download  = wp_is_mobile();;
-				if ($has_details) {
-					if(false) $showPayment = '<h3>'.wp_kses_post(wp_unslash($bacs_account->account_name)).'</h3>';
-					//&& (( !empty($dataQR) && $is_sent_email == false) || $is_sent_email == true) 
-					$showPayment = '<div>';
-					if (!$is_payment && $qrcode_url) {	//$this->plugin_settings['bank_transfer']['viet_qr'] == 'yes' && 
-						$showPayment .= '
-					<section class="woocommerce-mpay-bck-qr-scan">
-						'.sprintf('<img src="%s" class="bank-logo" style="%s"/>',MpayPayment::get_bank_icon($bacs_account->bank_name), MpayPayment::noQRBankLogo($bacs_account->bank_name)? 'display:none':'display:inline-block').'
-					<h2 class="wc-mpay-bck-bank-details-heading" style="text-align: center; margin-top: 20px">' . __('Bank transfer QR code', 'bck-verify-bank-transfer')  . '</h2>
-
-					<div style="">
-						<div id="qrcode" style="text-align: center;">
-							<img src="' . esc_html($qrcode_url) . '" onerror="qrcode_fallback(this)"  alt="mpay-bck QR Image" width="400px" />
-						</div>
-
-					</div>	
-					</section>';
-					}
-					else {
-						$showPayment .= sprintf('<img src="%s" class="bank-logo"/>',MpayPayment::get_bank_icon($bacs_account->bank_name));
-					}
-					$showPayment .= '<span class="qhtp-timer" style="display:none" id="timer_'.$i.'">03:00</span>';
-					$showPayment .= '<section class="woocommerce-mpay-bck-bank-details">
-						<!-- BANK DETAIL TITLE -->
-						<h2 class="wc-mpay-bck-bank-details-heading" style="text-align: center;">' . esc_html__('Our bank details', 'bck-verify-bank-transfer') . '</h2>';
-					if (!$is_payment)
-						$showPayment .= '<div><h4 style="color: #856404; max-width: 750px; margin: auto; margin-bottom: 20px; background-color: #ffeeba; padding: 15px; border-radius: 7px;">' .  sprintf(__("Please transfer the correct content <b style='font-size: 20px;'>%s</b> for we can confirm the payment", 'bck-verify-bank-transfer'), esc_html($account_fields['content']['value'])) . '</h4></div>
-
-								';
-					else {
-						$showPayment .= '<img src="' . plugins_url('../../assets/success-icon.png', __FILE__) . '"  style = "width: 100px; margin: 20px" id =""/>';
-					}
-					$showPayment .= '
-						<!-- BANK DETAIL INFO TABLE -->
-						<table class="table table-bordered" style="font-size: 15px;max-width: 800px;margin-left: auto;margin-right: auto;">
-						<tbody>
-						<tr class="" >
-								<td class="text-right"  style="text-align: right;">
-									<strong style="color: black;">' . __('Account name', 'bck-verify-bank-transfer') . ':</strong>
-									<br>
-								</td>
-								<td class="text-left payment-instruction" style="text-align: left;">
-									<div>
-										<span style="color: black;">' . esc_html($account_fields['account_name']['value']) . '</span>
-										<br>
-									</div>
-								</td>
-							</tr>
-							<tr class="" style="background-color:#FBFBFB;">
-								<td class="text-right"  style="text-align: right;">
-									<strong style="color: black;">' . __('Account number', 'bck-verify-bank-transfer') . ':</strong>
-								</td>
-								<td class="text-left payment-instruction" style="text-align: left;">
-									<span style="color: black;">' . esc_html($account_fields['account_number']['value']) . '</span>
-								</td>
-							</tr>
-							<tr class="" style="">
-								<td class="text-right" style="text-align: right;">
-									<strong style="color: black;">' . __('Bank', 'bck-verify-bank-transfer') . ':</strong>
-									<br>
-								</td>
-								<td class="text-left payment-instruction" style="text-align: left;">
-									<div>
-										<span style="color: black;">' . esc_html($account_fields['bank_name']['value']) . '</span>
-										<br>
-									</div>
-								</td>
-							</tr>
-							<tr class="" style="">
-								<td class="text-right"  style="text-align: right;">
-									<strong style="color: black;">' . __('Amount', 'bck-verify-bank-transfer') . ':</strong>
-									<br>
-								</td>
-								<td class="text-left payment-instruction" style="text-align: left;">
-									<div ng-switch-when="vcb" class="ng-scope">
-										<span style="color: black;">' . esc_html($account_fields['amount']['value']) . ' <sup>vnđ</sup></span>
-										<br>
-									</div>
-								</td>
-							</tr>
-							<tr class="" >
-								<td class="text-right" style="text-align: right;">
-									<strong style="color: black;">' . __('Content', 'bck-verify-bank-transfer') . '*:</strong>
-								</td>
-								<td class="text-left payment-instruction" style="text-align: left;">
-									<strong style="font-size: 20px;">
-									' . esc_html($account_fields['content']['value']) . '
-									</strong>
-								</td>
-							</tr>
-						</tbody>
-						</table>
-						<center style="margin-top: 20px;font-size: 15px;">
-						<form method="post" id = "form-submit-pay">
-						<input name="bank_id" type="hidden" value="' . $account_fields['account_number']['value'] . '">
-						<input name="order_id" type="hidden" value="' . $order_id . '">
-
-						
-						<button name="submit_paid" id="input_mpay" class="button wp-element-button submit_paid_'.$i.' '.$disabled.'" style="margin-bottom: 20px;" type="button">' . $order_content  . '</button>
-						</form>
-						</center>
-						<h5 style="color: red; display: none;" id="noTransaction_'.$i.'">' .  __("No matching transfers were found. The system is still checking the transaction", 'bck-verify-bank-transfer') . '</h5>
-					</section>
-					
-					<style>					  	
-						#downloadQR{
-							z-index:333;
-							position: fixed;
-							left: 0;
-							right: 0;
-							bottom: 0;
-							display:' . ($show_download ? 'block' : 'none') . '
-						}						
-					</style>';
-
-					if(strpos($output,'function fetchStatus')===false)//'.time().'
-					$showPayment.= '<script>
-					function startTimer(duration, display, cb) {
-					    var timer = duration, minutes, seconds,_t;
-					    _t = setInterval(function () {
-					        minutes = parseInt(timer / 60, 10);
-					        seconds = parseInt(timer % 60, 10);
-
-					        minutes = minutes < 10 ? "0" + minutes : minutes;
-					        seconds = seconds < 10 ? "0" + seconds : seconds;
-
-					        display.textContent = minutes + ":" + seconds;
-
-					        if (--timer < 0) {
-					        	clearInterval(_t);if(cb)cb();
-					            timer = duration;
-					        }
-					    }, 1000);
-					    display.style.display="inline-block";
-					}
-						function fetchStatus(i)
-						{
-							if("wc-' . $order_status . '" == "' . $this->plugin_settings['order_status']['order_status_after_paid'] . '"){
-								return;
-							}
-							startTimer(60*3, document.querySelector("#timer_"+i), function(){
-								document.getElementById("noTransaction_"+i).style.display = "block";
-									//document.getElementById("image_loading_"+i).style.display = "none";
-								document.querySelector("#timer_"+i).style.display = "none";
-									document.querySelector(".submit_paid_"+i).style.display="inline-block";
-									clearInterval(timer);
-							});
-							//document.getElementById("image_loading_"+i).style.display = "block";
-							document.querySelector(".submit_paid_"+i).style.display="none";
-							document.getElementById("noTransaction_"+i).style.display = "none";
-							let timeTemp = 0, timer;
-							
-							timer = setInterval(function(){
-								jQuery.ajax({
-									url : "' . site_url() . '/wp-admin/admin-ajax.php?__tm="+(+new Date),
-									type : "post",    
-									data: {action: "fetch_order_status_hpc", order_id: '.$order_id.'},  
-									error : function(response){
-									},
-									success : function( response ){
-										if(response == "' . $this->plugin_settings['order_status']['order_status_after_paid'] . '"){
-											window.location.reload(false);
-										}
-									}
-								});
-								if(timeTemp == 60000){ 
-									;
-								}
-								if(timeTemp == 120000){ 
-									return;
-								}
-								timeTemp = timeTemp + 3000;
-							}, 3000);
-						}
-						function qrcode_fallback(e) {
-							jQuery(e).closest("#qrcode").hide();
-							jQuery(e).closest(".woocommerce-mpay-bck-qr-scan").find(".wc-mpay-bck-bank-details-heading").hide();
-							jQuery("img.bank-logo").css("display","inline-block");
-						}
-						jQuery(document).ready(function($){
-							if('.($disabled?'false':'true').') $(".submit_paid_'.$i.'").click(function(){fetchStatus('.$i.')});
-							if('.($auto_check? 'true':'false').') fetchStatus('.$i.');
-						});
-					</script>';
-					
-					//echo $showPayment;
-					if ($is_sent_email && strpos($output, '.table-bordered')===false) {
-						$showPayment.= '
-					<style>
-						.table-bordered {
-							border: 1px solid rgba(0,0,0,.1);
-						}
-					</style>
-					';
-					}
-					$output.= $showPayment;//.'</div>';
-				}
-			}
+		$instructions_data = $this->get_payment_instructions_data( $order );
+		if ( ! is_array( $instructions_data ) || empty( $instructions_data['accounts'] ) ) {
+			return;
 		}
+
+		$accounts      = $instructions_data['accounts'];
+		$is_payment    = ! empty( $instructions_data['is_paid'] );
+		$auto_check    = ! empty( $instructions_data['auto_check_status'] );
+		$order_status  = (string) $order->get_status();
+		$expected_paid = (string) $instructions_data['expected_paid_status'];
+		$order_key     = (string) $instructions_data['order_key'];
+		$order_content = empty( $this->order_content ) ? __( 'I have already paid', 'bck-verify-bank-transfer' ) : $this->order_content;
+		$show_download = ! $is_sent_email && wp_is_mobile();
+
+		$output = '';
+		if ( count( $accounts ) > 1 ) {
+			$output .= '<p>' . esc_html__( 'Thanh toán một trong các tài khoản dưới đây', 'bck-verify-bank-transfer' ) . '</p>';
+		}
+		if ( ! $is_payment ) {
+			$output .= "<style>#image_loading{margin-left:auto;margin-right:auto;width:35%}#btnDownloadQR{width:100%;border-radius:0;padding-left:10px!important;padding-right:10px!important;border-color:#0274be;background-color:#0274be;color:#fff;line-height:1}td{width:25%}#qrcode canvas{border:2px solid #ccc;padding:20px}.woocommerce-mpay-bck-qr-scan{text-align:center;margin-top:0}.woocommerce-mpay-bck-bank-details{text-align:center;margin-top:10px}.woocommerce-mpay-bck-qr-scan img{margin:auto}.qhtp-timer{font-size:25px;}";
+			if ( count( $accounts ) <= 1 ) {
+				$output .= '#banks_details >h3{display:none;}';
+			}
+			$output .= '</style>';
+		}
+		$output .= '<div id="banks_details">';
+
+		if ( $is_payment ) {
+			$output .= '<div class="mpay-success"><img src="' . esc_url( MPAY_URL . '/assets/success-icon.png' ) . '" style="max-width: 100px; margin: 20px" alt="Paid" />';
+			$output .= '<h2>' . esc_html__( 'Bạn đã thanh toán', 'bck-verify-bank-transfer' ) . '</h2>';
+			$output .= '<a class="button wp-element-button mpay-home-button" href="' . esc_url( home_url( '/' ) ) . '">' . esc_html__( 'Return to homepage', 'bck-verify-bank-transfer' ) . '</a>';
 			$output .= '</div>';
-			
-			$output = wp_kses_post($output);
-			$output = str_replace( '&lt;', '<', $output );  // Decode <
-		    $output = str_replace( '&gt;', '>', $output );  // Decode >
-		    $output = str_replace( '&quot;', '"', $output ); // Decode "
-		    $output = str_replace( '&#039;', "'", $output ); // Decode '
-			echo $output;
+		} else {
+			foreach ( $accounts as $i => $account ) {
+				$qrcode_url   = $account['qr_url'];
+				$account_bank = $account['bank_id'];
+				$showPayment  = '<div>';
+				if ( $qrcode_url ) {
+					$logo_style   = MpayPayment::noQRBankLogo( $account_bank ) ? 'display:none' : 'display:inline-block';
+					$showPayment .= '<section class="woocommerce-mpay-bck-qr-scan">';
+					$showPayment .= sprintf( '<img src="%s" class="bank-logo" style="%s" alt="" />', esc_url( $account['bank_logo'] ), esc_attr( $logo_style ) );
+					$showPayment .= '<h2 class="wc-mpay-bck-bank-details-heading" style="text-align: center; margin-top: 20px">' . esc_html__( 'Bank transfer QR code', 'bck-verify-bank-transfer' ) . '</h2>';
+					$showPayment .= '<div id="qrcode" style="text-align: center;"><img src="' . esc_url( $qrcode_url ) . '" onerror="qrcode_fallback(this)" alt="mpay-bck QR Image" width="400px" /></div>';
+					$showPayment .= '</section>';
+				} else {
+					$showPayment .= sprintf( '<img src="%s" class="bank-logo" alt="" />', esc_url( $account['bank_logo'] ) );
+				}
+
+				if ( ! $is_sent_email ) {
+					$showPayment .= '<span class="qhtp-timer" style="display:none" id="timer_' . esc_attr( $i ) . '">03:00</span>';
+				}
+				$showPayment .= '<section class="woocommerce-mpay-bck-bank-details">';
+				$showPayment .= '<h2 class="wc-mpay-bck-bank-details-heading" style="text-align: center;">' . esc_html__( 'Our bank details', 'bck-verify-bank-transfer' ) . '</h2>';
+				$showPayment .= '<div><h4 style="color: #856404; max-width: 750px; margin: auto; margin-bottom: 20px; background-color: #ffeeba; padding: 15px; border-radius: 7px;">' . sprintf( __( "Please transfer the correct content <b style='font-size: 20px;'>%s</b> for we can confirm the payment", 'bck-verify-bank-transfer' ), esc_html( $account['transfer_content'] ) ) . '</h4></div>';
+				$showPayment .= '<table class="table table-bordered" style="font-size: 15px;max-width: 800px;margin-left: auto;margin-right: auto;"><tbody>';
+				$showPayment .= '<tr><td class="text-right" style="text-align: right;"><strong style="color: black;">' . esc_html__( 'Account name', 'bck-verify-bank-transfer' ) . ':</strong><br></td><td class="text-left payment-instruction" style="text-align: left;"><div><span style="color: black;">' . esc_html( $account['account_name'] ) . '</span><br></div></td></tr>';
+				$showPayment .= '<tr style="background-color:#FBFBFB;"><td class="text-right" style="text-align: right;"><strong style="color: black;">' . esc_html__( 'Account number', 'bck-verify-bank-transfer' ) . ':</strong></td><td class="text-left payment-instruction" style="text-align: left;"><span style="color: black;">' . esc_html( $account['account_number'] ) . '</span></td></tr>';
+				$showPayment .= '<tr><td class="text-right" style="text-align: right;"><strong style="color: black;">' . esc_html__( 'Bank', 'bck-verify-bank-transfer' ) . ':</strong><br></td><td class="text-left payment-instruction" style="text-align: left;"><div><span style="color: black;">' . esc_html( $account['bank_name'] ) . '</span><br></div></td></tr>';
+				$showPayment .= '<tr><td class="text-right" style="text-align: right;"><strong style="color: black;">' . esc_html__( 'Amount', 'bck-verify-bank-transfer' ) . ':</strong><br></td><td class="text-left payment-instruction" style="text-align: left;"><div><span style="color: black;">' . esc_html( $account['formatted_amount'] ) . ' <sup>vnđ</sup></span><br></div></td></tr>';
+				$showPayment .= '<tr><td class="text-right" style="text-align: right;"><strong style="color: black;">' . esc_html__( 'Content', 'bck-verify-bank-transfer' ) . '*:</strong></td><td class="text-left payment-instruction" style="text-align: left;"><strong style="font-size: 20px;">' . esc_html( $account['transfer_content'] ) . '</strong></td></tr>';
+				$showPayment .= '</tbody></table>';
+
+				if ( ! $is_sent_email ) {
+					$showPayment .= '<center style="margin-top: 20px;font-size: 15px;">';
+					$showPayment .= '<form method="post" id="form-submit-pay">';
+					$showPayment .= '<input name="bank_id" type="hidden" value="' . esc_attr( $account['account_number'] ) . '">';
+					$showPayment .= '<input name="order_id" type="hidden" value="' . esc_attr( $order_id ) . '">';
+					$showPayment .= '<button name="submit_paid" id="input_mpay" class="button wp-element-button submit_paid_' . esc_attr( $i ) . '" style="margin-bottom: 20px;" type="button">' . esc_html( $order_content ) . '</button>';
+					$showPayment .= '</form></center>';
+					$showPayment .= '<h5 style="color: red; display: none;" id="noTransaction_' . esc_attr( $i ) . '">' . esc_html__( 'No matching transfers were found. The system is still checking the transaction', 'bck-verify-bank-transfer' ) . '</h5>';
+					$showPayment .= '<style>#downloadQR{z-index:333;position:fixed;left:0;right:0;bottom:0;display:' . ( $show_download ? 'block' : 'none' ) . '}</style>';
+				} else {
+					$showPayment .= '<style>.table-bordered{border:1px solid rgba(0,0,0,.1);}</style>';
+				}
+				$showPayment .= '</section></div>';
+
+				$output .= $showPayment;
+			}
 		}
 
+		$output .= '</div>';
+
+		if ( ! $is_sent_email && ! $is_payment ) {
+			$ajax_url = admin_url( 'admin-ajax.php' );
+			$output  .= '<script>
+			function startTimer(duration, display, cb) {
+				var timer = duration, minutes, seconds, _t;
+				_t = setInterval(function () {
+					minutes = parseInt(timer / 60, 10);
+					seconds = parseInt(timer % 60, 10);
+					minutes = minutes < 10 ? "0" + minutes : minutes;
+					seconds = seconds < 10 ? "0" + seconds : seconds;
+					if (display) display.textContent = minutes + ":" + seconds;
+					if (--timer < 0) {
+						clearInterval(_t);
+						if (cb) cb();
+					}
+				}, 1000);
+				if (display) display.style.display = "inline-block";
+				return _t;
+			}
+			var bckActivePollers = {};
+			function fetchStatus(i) {
+				var expected = ' . wp_json_encode( $expected_paid ) . ';
+				var currentStatus = ' . wp_json_encode( 'wc-' . $order_status ) . ';
+				if (expected !== "wc-default" && currentStatus === expected) {
+					return;
+				}
+				if (bckActivePollers[i]) {
+					clearInterval(bckActivePollers[i]);
+				}
+				var btn = document.querySelector(".submit_paid_" + i);
+				var notice = document.getElementById("noTransaction_" + i);
+				var timerEl = document.querySelector("#timer_" + i);
+				if (btn) btn.style.display = "none";
+				if (notice) notice.style.display = "none";
+				var elapsedMs = 0;
+				var countdownTimer = startTimer(60 * 3, timerEl, function () {
+					if (notice) notice.style.display = "block";
+					if (timerEl) timerEl.style.display = "none";
+					if (btn) btn.style.display = "inline-block";
+					if (bckActivePollers[i]) {
+						clearInterval(bckActivePollers[i]);
+						delete bckActivePollers[i];
+					}
+				});
+				bckActivePollers[i] = setInterval(function () {
+					if (elapsedMs >= 180000) {
+						clearInterval(bckActivePollers[i]);
+						clearInterval(countdownTimer);
+						delete bckActivePollers[i];
+						return;
+					}
+					elapsedMs += 3000;
+					jQuery.ajax({
+						url: ' . wp_json_encode( $ajax_url ) . ' + "?__tm=" + (+new Date()),
+						type: "post",
+						data: { action: "fetch_order_status_hpc", order_id: ' . absint( $order_id ) . ', order_key: ' . wp_json_encode( $order_key ) . ' },
+						success: function (response) {
+							if (expected === "wc-default" ? (response === "wc-processing" || response === "wc-completed") : response === expected) {
+								clearInterval(bckActivePollers[i]);
+								clearInterval(countdownTimer);
+								window.location.reload();
+							}
+						}
+					});
+				}, 3000);
+			}
+			function qrcode_fallback(e) {
+				jQuery(e).closest("#qrcode").hide();
+				jQuery(e).closest(".woocommerce-mpay-bck-qr-scan").find(".wc-mpay-bck-bank-details-heading").hide();
+				jQuery("img.bank-logo").css("display", "inline-block");
+			}
+			jQuery(document).ready(function ($) {
+				$("[class*=\'submit_paid_\']").on("click", function () {
+					var match = this.className.match(/submit_paid_(\d+)/);
+					if (match) fetchStatus(parseInt(match[1], 10));
+				});
+				if (' . ( $auto_check ? 'true' : 'false' ) . ') {
+					fetchStatus(0);
+				}
+			});
+			</script>';
+		}
+
+		// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- Every dynamic value above is escaped with esc_html/esc_attr/esc_url/wp_json_encode.
+		echo $output;
 	}
 	
 	/**
@@ -640,6 +641,11 @@ else {
 	{
 
 		$order = wc_get_order($order_id);
+		if ( ! $order ) {
+			return array(
+				'result' => 'failure',
+			);
+		}
 
 		if ($order->get_total() > 0) {
 			// Mark as on-hold (we're awaiting the payment).
@@ -648,7 +654,9 @@ else {
 			$order->payment_complete();
 		}
 		// Remove cart.
-		WC()->cart->empty_cart();
+		if ( function_exists( 'WC' ) && WC()->cart ) {
+			WC()->cart->empty_cart();
+		}
 
 		// Return thankyou redirect.
 		return array(
@@ -718,31 +726,37 @@ else {
 	}
 	public function get_qrcode_vietqr_img_url($account_fields)
 	{
-		$bank = $account_fields['bin']['value'];
-		$accountNo = $account_fields['account_number']['value'];
-		$accountName = $account_fields['account_name']['value'];
-		$acqId = $account_fields['bin']['value'];
-		$addInfo = $account_fields['content']['value'];
-		$amount = (int)preg_replace("/([^0-9\\.])/i", "", $account_fields['amount']['value']);
-			
-		if(is_numeric($acqId)) {
-			$format = "vietqr_net_2";
-			$img_url = "https://api.vietqr.io/{$acqId}/{$accountNo}/{$amount}/{$addInfo}/{$format}.jpg";
-			$pay_url = "https://api.vietqr.io/{$acqId}/{$accountNo}/{$amount}/{$addInfo}";
+		$bank        = isset( $account_fields['bin']['value'] ) ? (string) $account_fields['bin']['value'] : '';
+		$accountNo   = isset( $account_fields['account_number']['value'] ) ? (string) $account_fields['account_number']['value'] : '';
+		$accountName = isset( $account_fields['account_name']['value'] ) ? (string) $account_fields['account_name']['value'] : '';
+		$acqId       = $bank;
+		$addInfo     = isset( $account_fields['content']['value'] ) ? (string) $account_fields['content']['value'] : '';
+		if ( isset( $account_fields['raw_amount']['value'] ) && is_numeric( $account_fields['raw_amount']['value'] ) ) {
+			$amount = (int) round( (float) $account_fields['raw_amount']['value'] );
+		} else {
+			$amount = (int) preg_replace( '/[^0-9]/', '', isset( $account_fields['amount']['value'] ) ? (string) $account_fields['amount']['value'] : '0' );
 		}
-		else {
-			$img_url = "";
-			$pay_url = "";
-			if($bank=='momo') {
-				$img_url = get_rest_url(null, "bck/v1/qrcode?app=momo&phone={$accountNo}&price={$amount}&content=".urlencode($addInfo));
-			}
-			else if($bank=='viettelpay') {
-				$img_url = get_rest_url(null, "bck/v1/qrcode?app=viettelpay&phone={$accountNo}&price={$amount}&content=".urlencode($addInfo));
+
+		unset( $accountName );
+
+		if ( is_numeric( $acqId ) ) {
+			$format      = 'vietqr_net_2';
+			$encodedAcct = rawurlencode( $accountNo );
+			$encodedInfo = rawurlencode( $addInfo );
+			$img_url     = "https://api.vietqr.io/{$acqId}/{$encodedAcct}/{$amount}/{$encodedInfo}/{$format}.jpg";
+			$pay_url     = "https://api.vietqr.io/{$acqId}/{$encodedAcct}/{$amount}/{$encodedInfo}";
+		} else {
+			$img_url = '';
+			$pay_url = '';
+			if ( 'momo' === $bank ) {
+				$img_url = get_rest_url( null, 'bck/v1/qrcode?app=momo&phone=' . urlencode( $accountNo ) . '&price=' . $amount . '&content=' . urlencode( $addInfo ) );
+			} elseif ( 'viettelpay' === $bank ) {
+				$img_url = get_rest_url( null, 'bck/v1/qrcode?app=viettelpay&phone=' . urlencode( $accountNo ) . '&price=' . $amount . '&content=' . urlencode( $addInfo ) );
 			}
 		}
 		return array(
-			"img_url" => $img_url,
-			"pay_url" => $pay_url,
+			'img_url' => $img_url,
+			'pay_url' => $pay_url,
 		);
 	}
 	public function get_qrcode_vietqr($account_fields)
