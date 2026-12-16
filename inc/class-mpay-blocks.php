@@ -52,18 +52,31 @@ final class Mpay_Blocks {
 			return '';
 		}
 
-		$output = $gateway->render_block_payment_details( $order_id );
+		$output   = $gateway->render_block_payment_details( $order_id );
 		// The legacy renderer contains an inline polling script. Block markup is hydrated by React,
 		// so keep the server-rendered instructions and attach a block-safe poller instead.
-		$output = preg_replace( '#<script\b[^>]*>.*?</script>#is', '', $output );
-		$handle = 'bck-block-order-status';
+		$output   = preg_replace( '#<script\b[^>]*>.*?</script>#is', '', $output );
 		$settings = MpayPayment::get_settings();
-		$expected = isset( $settings['order_status']['order_status_after_paid'] ) ? $settings['order_status']['order_status_after_paid'] : 'wc-completed';
-		if ( ! wp_script_is( $handle, 'registered' ) ) {
-			wp_register_script( $handle, '', array(), '2.0.2', true );
-			wp_add_inline_script( $handle, '(function(){var root=document.querySelector(".bck-block-order-confirmation");if(!root)return;var expected=' . wp_json_encode( $expected ) . ';setInterval(function(){fetch(' . wp_json_encode( admin_url( 'admin-ajax.php?action=fetch_order_status_hpc&order_id=' . absint( $order_id ) ) ) . ').then(function(r){return r.text();}).then(function(status){if(status===expected)window.location.reload();});},3000);}());' );
+		if ( ! MpayPayment::is_order_paid_for_bck( $order, $settings ) ) {
+			$handle   = 'bck-block-order-status';
+			$expected = isset( $settings['order_status']['order_status_after_paid'] ) ? $settings['order_status']['order_status_after_paid'] : 'wc-completed';
+			$poll_url = add_query_arg(
+				array(
+					'action'    => 'fetch_order_status_hpc',
+					'order_id'  => absint( $order_id ),
+					'order_key' => (string) $order->get_order_key(),
+				),
+				admin_url( 'admin-ajax.php' )
+			);
+			if ( ! wp_script_is( $handle, 'registered' ) ) {
+				wp_register_script( $handle, '', array(), '2.0.5', true );
+				wp_add_inline_script(
+					$handle,
+					'(function(){var root=document.querySelector(".bck-block-order-confirmation");if(!root)return;var expected=' . wp_json_encode( $expected ) . ';var url=' . wp_json_encode( $poll_url ) . ';var attempts=0;var timer=setInterval(function(){if(++attempts>180){clearInterval(timer);return;}fetch(url).then(function(r){return r.ok?r.text():"";}).then(function(status){if(!status)return;if(expected==="wc-default"?(status==="wc-processing"||status==="wc-completed"):status===expected){clearInterval(timer);window.location.reload();}});},3000);}());'
+				);
+			}
+			wp_enqueue_script( $handle );
 		}
-		wp_enqueue_script( $handle );
 
 		return '<div class="bck-block-order-confirmation">' . $output . '</div>';
 	}

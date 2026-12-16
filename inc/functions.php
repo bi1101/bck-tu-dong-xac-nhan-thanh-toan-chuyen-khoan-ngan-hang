@@ -80,6 +80,9 @@ function hpc_parse_code($des, $prefix, $insensitive){
 }
 function hpc_parse_order_id($des, $prefix, $insensitive){
 	$orderCode = hpc_parse_code($des, $prefix, $insensitive);
+	if ( null === $orderCode || '' === $orderCode ) {
+		return null;
+	}
 	$prefixLength = strlen($prefix);
 
 	$orderId = intval(substr($orderCode, $prefixLength ));
